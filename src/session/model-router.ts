@@ -6,20 +6,18 @@
  * - 不再保留 `server-default` 占位 ID 与旧 agent 的档位后缀路由兼容路径；
  * - 思考档位不在 agent 声明选项内时直接抛 `AGY_EFFORT_UNSUPPORTED`（绝不静默收敛）。
  */
-import { LlmError } from '@deepseek-ai/dsh-llm'
+
 import type {
   SessionConfigOption,
   SessionConfigSelect,
   SessionConfigSelectGroup,
   SessionConfigSelectOption,
 } from '@agentclientprotocol/sdk'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import { AGY_ROUTING_ERROR } from '../core/errors.js'
 import type { AgentLink } from '../protocol/agent-link.js'
 
-export const AGY_ROUTING_ERROR = {
-  NO_MODEL_SELECTOR: 'AGY_NO_MODEL_SELECTOR',
-  MODEL_SELECTION_MISMATCH: 'AGY_MODEL_SELECTION_MISMATCH',
-  EFFORT_UNSUPPORTED: 'AGY_EFFORT_UNSUPPORTED',
-} as const
+export { AGY_ROUTING_ERROR }
 
 export interface ModelSelector {
   configId: string
@@ -33,7 +31,9 @@ export interface ThoughtLevelSelector {
   currentValue?: string
 }
 
-function isSelect(option: SessionConfigOption): option is SessionConfigOption & SessionConfigSelect & { type: 'select' } {
+function isSelect(
+  option: SessionConfigOption,
+): option is SessionConfigOption & SessionConfigSelect & { type: 'select' } {
   return option.type === 'select'
 }
 
@@ -51,7 +51,9 @@ export function flattenSelectOptions(options: SessionConfigSelect['options']): r
   return [...(options as SessionConfigSelectOption[])]
 }
 
-export function findModelSelector(configOptions: readonly SessionConfigOption[] | null | undefined): ModelSelector | undefined {
+export function findModelSelector(
+  configOptions: readonly SessionConfigOption[] | null | undefined,
+): ModelSelector | undefined {
   if (!configOptions?.length) return undefined
   const picked = configOptions.filter(isSelect).find((option) => option.category === 'model')
   if (!picked) return undefined
@@ -62,7 +64,9 @@ export function findModelSelector(configOptions: readonly SessionConfigOption[] 
   }
 }
 
-export function findThoughtLevelSelector(configOptions: readonly SessionConfigOption[] | null | undefined): ThoughtLevelSelector | undefined {
+export function findThoughtLevelSelector(
+  configOptions: readonly SessionConfigOption[] | null | undefined,
+): ThoughtLevelSelector | undefined {
   if (!configOptions?.length) return undefined
   const picked = configOptions.filter(isSelect).find((option) => option.category === 'thought_level')
   if (!picked) return undefined
@@ -128,14 +132,18 @@ export async function applySessionSelection(input: {
       { sessionId: input.sessionId, configId: modelSelector.configId, value: input.model },
       { signal: input.signal },
     )
-    if (resp.configOptions?.length) {
-      latestOptions = resp.configOptions
-      input.onConfigOptions?.(latestOptions)
-    }
-    const confirmed = findModelSelector(latestOptions)?.currentValue
-    if (confirmed !== undefined && confirmed !== input.model) {
+    if (!Array.isArray(resp.configOptions) || resp.configOptions.length === 0) {
       throw LlmError.fromFailure({
-        message: `ACP agent 未确认所选模型（请求=${input.model}，实际=${confirmed}）`,
+        message: `ACP agent 未返回有效的 configOptions 以确认所选模型（请求=${input.model}）`,
+        code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
+      })
+    }
+    latestOptions = resp.configOptions
+    input.onConfigOptions?.(latestOptions)
+    const confirmed = findModelSelector(latestOptions)?.currentValue
+    if (confirmed !== input.model) {
+      throw LlmError.fromFailure({
+        message: `ACP agent 未确认所选模型（请求=${input.model}，实际=${confirmed ?? '未声明'}）`,
         code: AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
       })
     }
@@ -163,9 +171,20 @@ export async function applySessionSelection(input: {
         { sessionId: input.sessionId, configId: thoughtSelector.configId, value: requestedEffort },
         { signal: input.signal },
       )
-      if (resp.configOptions?.length) {
-        latestOptions = resp.configOptions
-        input.onConfigOptions?.(latestOptions)
+      if (!Array.isArray(resp.configOptions) || resp.configOptions.length === 0) {
+        throw LlmError.fromFailure({
+          message: `ACP agent 未返回有效的 configOptions 以确认思考档位（请求=${requestedEffort}）`,
+          code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+        })
+      }
+      latestOptions = resp.configOptions
+      input.onConfigOptions?.(latestOptions)
+      const confirmed = findThoughtLevelSelector(latestOptions)?.currentValue
+      if (confirmed !== requestedEffort) {
+        throw LlmError.fromFailure({
+          message: `ACP agent 未确认所选思考档位（请求=${requestedEffort}，实际=${confirmed ?? '未声明'}）`,
+          code: AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
+        })
       }
     }
   }
@@ -189,9 +208,13 @@ export async function enforceDefaultAgentMode(input: {
   if (!current || current === 'default') return
   const declared = input.modes?.availableModes?.some((entry) => entry.id === 'default') ?? false
   if (!declared) {
-    input.log?.warn(`antigravity-acp: 会话当前处于非默认模式 ${current} 且 agent 未声明 default 模式 session=${input.sessionId}`)
+    input.log?.warn(
+      `antigravity-acp: 会话当前处于非默认模式 ${current} 且 agent 未声明 default 模式 session=${input.sessionId}`,
+    )
     return
   }
   await input.link.setMode({ sessionId: input.sessionId, modeId: 'default' }, { signal: input.signal })
-  input.log?.info(`antigravity-acp: 已将 ACP 会话模式由 ${current} 强制锁定为 default（权限由 DSH 统一接管）session=${input.sessionId}`)
+  input.log?.info(
+    `antigravity-acp: 已将 ACP 会话模式由 ${current} 强制锁定为 default（权限由 DSH 统一接管）session=${input.sessionId}`,
+  )
 }

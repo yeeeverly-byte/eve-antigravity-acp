@@ -1,8 +1,8 @@
 {
   "name": "@eve/antigravity-acp",
-  "version": "2.0.2-eve.2",
-  "description": "Unofficial Antigravity ACP provider for DSH with an offline MCP isolation and token rotation check.",
+  "version": "2.4.0-eve.1",
   "private": true,
+  "description": "Unofficial Antigravity ACP provider for DSH (MIT fork of AlaIchhe/dsh-antigravity-acp 2.4.0) with an offline MCP preload & isolation diagnostic.",
   "displayName": "Eve Antigravity ACP",
   "keywords": [
     "dsh",
@@ -45,6 +45,8 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-theme",
+        "@deepseek-ai/dsh-client-ui-responsive",
         "@deepseek-ai/dsh-api-remotes"
       ]
     }
@@ -59,12 +61,22 @@
     "scripts/doctor.mjs"
   ],
   "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "lint": "biome check src tests scripts vitest.config.ts",
+    "lint:fix": "biome check --write src tests scripts vitest.config.ts",
+    "format": "biome format --write src tests scripts vitest.config.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "vitest run",
-    "test:fast": "vitest run --exclude 'tests/real-*.test.ts' --exclude 'tests/integration-real-agent.test.ts'",
-    "test:real": "vitest run tests/real-session-core.test.ts",
-    "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
-    "check": "npm run typecheck && npm run build && npm run test",
+    "test:unit": "AGY_REAL_ACP=0 vitest run --exclude 'tests/real-*.test.ts' --exclude 'tests/integration-real-agent.test.ts'",
+    "test:fast": "npm run test:unit",
+    "test:real": "AGY_REAL_ACP=1 vitest run tests/real-session-core.test.ts",
+    "contract:sync": "node scripts/sync-agy-contract-fixtures.mjs",
+    "check:baseline": "node scripts/check-contract-baseline.mjs",
+    "check:contract": "npm run check:baseline && vitest run tests/contract-gate.test.ts tests/contract-live.test.ts",
+    "check:contract:live": "AGY_REQUIRE_LIVE_CONTRACT=1 vitest run tests/contract-live.test.ts",
+    "build": "npm run clean && tsc -p tsconfig.build.json && node scripts/build-client.mjs",
+    "check": "npm run check:baseline && npm run lint && npm run typecheck && npm run build && npm run test:unit",
+    "check:refactor": "AGY_CONTRACT_LOCK_BASE=HEAD npm run check",
     "doctor": "node scripts/doctor.mjs"
   },
   "peerDependencies": {
@@ -80,18 +92,20 @@
     "undici": "8.12.2"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@deepseek-ai/cordis": "4.2.0",
     "@deepseek-ai/dsh-attachment": "0.3.0-rc.1",
     "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
     "@deepseek-ai/dsh-session": "0.3.0-rc.1",
     "@deepseek-ai/dsh-subprocess": "0.3.0-rc.1",
     "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.1",
-    "@types/node": "^22.19.0",
+    "@types/node": "^24.19.5",
     "@types/react": "~19.3.3",
-    "@types/react-test-renderer": "19.3.1",
-    "dsh-provider-ui": "^0.3.0",
+    "@types/react-dom": "^19.3.0",
+    "dsh-provider-ui": "^1.1.2",
+    "happy-dom": "^21.0.4",
     "react": "19.3.1",
-    "react-test-renderer": "19.3.1",
+    "react-dom": "^19.3.1",
     "rolldown": "^1.2.14",
     "typescript": "^5.9.3",
     "vitest": "^5.0.4"

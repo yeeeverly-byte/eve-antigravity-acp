@@ -1,31 +1,35 @@
 /**
- * ACP 会话打开 / 恢复 / 分叉生命周期服务与上游模型目录缺失退位守卫。
+ * ACP 会话打开 / 恢复 / 分叉生命周期服务与统一模型缺失退位守卫（`#withModelRecovery`）。
  *
- * 统一消除 `adapter.ts` 中 `newSession` / `resumeSession` / `forkSession` 三处重复的
- * MCP 桥接注册、模型目录残缺前置拦截、优雅退位冷启重试、配置校准与错误分级逻辑。
+ * 将 `openNew` / `resume` / `fork` / `forkEphemeral` 四条路径的模型目录残缺前置拦截、
+ * 优雅退位冷启重试、配置校准与错误分级收拢为唯一实现。
  */
-import { LlmError } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions as LlmGenerateOptions } from '@deepseek-ai/dsh-llm'
-
-type GenerateOptions = LlmGenerateOptions<string>
 import type { McpServer as AcpMcpServer, SessionConfigOption } from '@agentclientprotocol/sdk'
-import { AGY_LINK_ERROR, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
-import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
-import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
+import { LlmError, type GenerateOptions as LlmGenerateOptions } from '@deepseek-ai/dsh-llm'
 import type { McpToolBridge } from '../bridge/mcp-bridge.js'
-import { throwIfAborted } from '../runtime/abort.js'
+import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
+import { throwIfAborted } from '../core/abort.js'
+import { AGY_ADAPTER_ERROR } from '../core/errors.js'
+import { isRecord } from '../core/guards.js'
+import type { AgentLinkHandlers } from '../protocol/agent-link.js'
+import { AGY_LINK_ERROR, AgentLink, AgentLinkError, isResourceNotFoundError } from '../protocol/agent-link.js'
 import type { CatalogStore } from './catalog-store.js'
 import { AGY_ROUTING_ERROR, applySessionSelection, enforceDefaultAgentMode, findModelSelector } from './model-router.js'
 import type { EvaluatedRecord, LiveSession, SessionCoordinator } from './session-coordinator.js'
-import { routeBaseFingerprint, routeFingerprint, routeSystemFingerprint, systemMessagesDigest } from './session-reuse.js'
+import {
+  routeBaseFingerprint,
+  routeFingerprint,
+  routeSystemFingerprint,
+  systemMessagesDigest,
+} from './session-reuse.js'
 import type { SessionMapEntry } from './session-store.js'
 import { isModelNotFoundErrorText } from './turn-runner.js'
 
+type GenerateOptions = LlmGenerateOptions<string>
+
 const DEFAULT_MODEL_RECOVERY_COOLDOWN_MS = 60_000
 
-export const AGY_ADAPTER_ERROR = {
-  SESSION_UNRECOVERABLE: 'AGY_SESSION_UNRECOVERABLE',
-} as const
+export { AGY_ADAPTER_ERROR }
 
 export interface LifecycleLog {
   info(message: string): void
@@ -47,14 +51,17 @@ export interface OpenedSessionPayload {
 
 export interface SessionLifecycleOptions {
   cwd: string
+  resolveCwd?: (dshSessionId?: string) => string
   bridge: McpToolBridge
   catalog: CatalogStore
   coordinator: SessionCoordinator
   handlers: AgentLinkHandlers
   getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal) => Promise<AgentLink>
   observeLink: (link: AgentLink) => void
-  retireLink?: (link: AgentLink) => Promise<boolean | void>
+  retireLink?: (link: AgentLink) => Promise<boolean | undefined>
   modelRecoveryCooldownMs?: number
+  /** 是否在 `session/new` / `resume` / `fork` 后校验上游已完成 `tools/list` 预载；默认对真实 `AgentLink` 自动开启。 */
+  verifyMcpPreload?: boolean
   resolveAccount?: () => LifecycleAccountRef | undefined
   onTierObserved?: (tierName: string, account?: LifecycleAccountRef) => void
   onEphemeralSessionClosed?: (sessionId: string, account?: LifecycleAccountRef) => void
@@ -68,6 +75,18 @@ export interface NewSessionResult {
   configOptions?: readonly SessionConfigOption[]
 }
 
+interface RecoveryAttemptContext {
+  readonly link: AgentLink
+  readonly attempt: number
+  readonly avoidLink: AgentLink | undefined
+  /** 注册在当前尝试抛出异常时必须先执行的清理逻辑（位于退位/终端错误处理之前）。 */
+  onFail(cleanup: () => void): void
+}
+
+type RecoveryStepResult<T> =
+  | { readonly retry: true; readonly avoidCurrentLink?: boolean; readonly countModelAttempt?: boolean }
+  | { readonly retry: false; readonly value: T }
+
 export class SessionLifecycleService {
   readonly #options: SessionLifecycleOptions
   /** 按 `(account, model)` 记录最近一次触发进程退位自愈的污染链路与时间，防风暴且允许同污染链并发请求共享重试。 */
@@ -79,6 +98,12 @@ export class SessionLifecycleService {
 
   constructor(options: SessionLifecycleOptions) {
     this.#options = options
+  }
+
+  #resolveCwd(sessionId: GenerateOptions['sessionId'] | undefined): string {
+    const id = sessionId === undefined ? undefined : String(sessionId)
+    const resolved = this.#options.resolveCwd?.(id)?.trim()
+    return resolved && resolved.length > 0 ? resolved : this.#options.cwd
   }
 
   /**
@@ -128,9 +153,12 @@ export class SessionLifecycleService {
 
   closeSessionQuietly(link: AgentLink, sessionId: string | undefined): Promise<void> {
     if (!sessionId || link.closed) return Promise.resolve()
-    const op = link.closeSession(sessionId).catch(() => undefined).finally(() => {
-      if (this.#pendingCloses.get(sessionId) === op) this.#pendingCloses.delete(sessionId)
-    })
+    const op = link
+      .closeSession(sessionId)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.#pendingCloses.get(sessionId) === op) this.#pendingCloses.delete(sessionId)
+      })
     this.#pendingCloses.set(sessionId, op)
     return op
   }
@@ -150,6 +178,139 @@ export class SessionLifecycleService {
     }
   }
 
+  #shouldVerifyMcpPreload(link: AgentLink, mcpServers: readonly AcpMcpServer[]): boolean {
+    if (mcpServers.length === 0) return false
+    if (this.#options.verifyMcpPreload !== undefined) return this.#options.verifyMcpPreload
+    return link instanceof AgentLink
+  }
+
+  #formatScopeDiag(bridgeOwner: string): string {
+    const diag = this.#options.bridge.scopeDiagnostics(bridgeOwner)
+    if (!diag) return 'scope=missing'
+    return (
+      `valid=${diag.valid} gen=${diag.generation} toolsVer=${diag.toolsVersion} ` +
+      `listedVer=${diag.lastListedVersion ?? 'none'} sessions=${diag.sessionCount} ` +
+      `httpReq=${diag.httpRequests} lastHttp=${diag.lastHttpMethod ?? '-'}:${diag.lastHttpStatus ?? '-'}`
+    )
+  }
+
+  /**
+   * 校验 `agy` 在 `session/new` / `resume` / `fork` 期间是否确实完成了私有 MCP 桥的 `tools/list` 预载：
+   * - 上游 `preloadMCPServers` 遇错会静默吞进 `serverState.Error` 并照常返回会话成功，导致首轮以 0 MCP 工具发送给模型；
+   * - 第 1 次未就绪：同链路轮换 token 重试一次（快速自愈偶发并发握手抖动）；
+   * - 第 2 次仍未就绪：若可优雅退位旧进程，则退位冷启新进程再试一次；
+   * - 仍未就绪：明确抛 `AGY_MCP_PRELOAD_FAILED`，绝不放行 0 工具残缺回合。
+   */
+  async #verifyMcpPreloadOrRecover(input: {
+    readonly opName: 'session/new' | 'session/resume' | 'session/fork'
+    readonly link: AgentLink
+    readonly avoidLink: AgentLink | undefined
+    readonly bridgeOwner: string
+    readonly mcpServers: readonly AcpMcpServer[]
+    readonly sessionId: string
+    readonly failureCount: number
+    readonly cleanupBeforeRetry: () => Promise<void> | void
+  }): Promise<'ok' | 'retry-same-link' | 'retry-fresh-link'> {
+    if (!this.#shouldVerifyMcpPreload(input.link, input.mcpServers)) return 'ok'
+    if (this.#options.bridge.hasListedCurrentTools(input.bridgeOwner)) return 'ok'
+
+    const diagText = this.#formatScopeDiag(input.bridgeOwner)
+    this.#options.bridge.invalidateScope(input.bridgeOwner, `${input.opName} MCP 工具预载未就绪`)
+    await input.cleanupBeforeRetry()
+
+    if (input.failureCount === 0) {
+      this.#options.log?.warn(
+        `antigravity-acp: ${input.opName} 返回但 MCP 桥未收到 tools/list（session=${input.sessionId}，${diagText}），轮换凭证同链路重试`,
+      )
+      return 'retry-same-link'
+    }
+
+    if (input.failureCount === 1 && this.#options.retireLink && input.link !== input.avoidLink) {
+      await this.#options.retireLink(input.link).catch(() => undefined)
+      this.#options.log?.warn(
+        `antigravity-acp: ${input.opName} 同链路重试后 MCP 桥仍未收到 tools/list（session=${input.sessionId}，${diagText}），已优雅退位旧进程并冷启新进程重试`,
+      )
+      return 'retry-fresh-link'
+    }
+
+    this.#options.log?.warn(
+      `antigravity-acp: ${input.opName} 连续未能完成 MCP tools/list 预载（session=${input.sessionId}，${diagText}），中止本轮以防无工具空跑`,
+    )
+    throw LlmError.fromFailure({
+      message: `MCP 工具预载未就绪：上游 agy acp 在 ${input.opName} 后未拉取 dsh-tools 工具清单（${diagText}），已中止本轮发送以避免无工具空跑。请稍后重试。`,
+      code: AGY_ADAPTER_ERROR.MCP_PRELOAD_FAILED,
+    })
+  }
+
+  /* ── 统一模型缺失退位重试编排器 ─────────────────────────────────── */
+
+  async #withModelRecovery<T>(input: {
+    readonly opLabel: 'session/new' | 'session/resume' | 'session/fork' | '压缩临时 session/fork'
+    readonly model: string
+    readonly account: LifecycleAccountRef | undefined
+    readonly signal?: AbortSignal
+    readonly initialAttempt?: number
+    readonly initialAvoidLink?: AgentLink
+    readonly run: (ctx: RecoveryAttemptContext) => Promise<RecoveryStepResult<T>>
+    readonly onAbort?: () => void
+    readonly onTerminalError?: (error: unknown, link: AgentLink) => Promise<T> | T
+  }): Promise<T> {
+    let avoidLink = input.initialAvoidLink
+    let modelAttempt = input.initialAttempt ?? 0
+
+    // 最多 5 轮迭代：兼容模型目录退位（1 次）与 MCP 预载自愈（同链路 1 次 + 退位冷启 1 次）。
+    for (let iter = 0; iter < 5; iter += 1) {
+      if (modelAttempt > 1) break
+      const link = await this.#options.getLink(this.#options.handlers, input.signal)
+      this.#options.observeLink(link)
+      const cleanups: Array<() => void> = []
+      const ctx: RecoveryAttemptContext = {
+        link,
+        attempt: modelAttempt,
+        avoidLink,
+        onFail(fn) {
+          cleanups.push(fn)
+        },
+      }
+      try {
+        const result = await input.run(ctx)
+        if (result.retry) {
+          if (result.avoidCurrentLink !== false) avoidLink = link
+          if (result.countModelAttempt !== false) modelAttempt += 1
+          continue
+        }
+        return result.value
+      } catch (error) {
+        const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
+        if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
+        for (const fn of cleanups) fn()
+
+        if (input.signal?.aborted) {
+          input.onAbort?.()
+          throwIfAborted(input.signal)
+        }
+        if (
+          missingModel &&
+          modelAttempt === 0 &&
+          link !== avoidLink &&
+          (await this.tryRetireLinkForMissingModel(link, input.model, input.account))
+        ) {
+          this.#options.log?.warn(
+            `antigravity-acp: ${input.opLabel} 选型命中 Unknown model ID（${input.model}），已优雅退位旧进程并冷启新进程重试`,
+          )
+          avoidLink = link
+          modelAttempt += 1
+          continue
+        }
+        if (input.onTerminalError) {
+          return await input.onTerminalError(error, link)
+        }
+        throw error
+      }
+    }
+    throw new Error(`unreachable: ${input.opLabel} model recovery loop exhausted`)
+  }
+
   /* ── 新建 / 恢复 / 分叉 ──────────────────────────────────────────── */
 
   async openNew(
@@ -159,65 +320,92 @@ export class SessionLifecycleService {
     attempt = 0,
     avoidLink?: AgentLink,
   ): Promise<NewSessionResult> {
-    const link = await this.#options.getLink(this.#options.handlers, options.signal)
-    this.#options.observeLink(link)
-    throwIfAborted(options.signal)
-
     const tools = options.tools ?? []
-    let bridgeBegun = false
-    let sessionId: string | undefined
-    try {
-      const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
-      bridgeBegun = tools.length > 0
+    const ephemeral = options.purpose !== undefined
+    let mcpPreloadFailures = 0
+    return await this.#withModelRecovery<NewSessionResult>({
+      opLabel: 'session/new',
+      model: options.model,
+      account,
+      signal: options.signal,
+      initialAttempt: attempt,
+      initialAvoidLink: avoidLink,
+      run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
+        throwIfAborted(options.signal)
+        let bridgeBegun = false
+        let sessionId: string | undefined
+        onFail(() => {
+          if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '会话初始化失败')
+          this.#closeSessionAndNotifyIfEphemeral(link, sessionId, ephemeral, account)
+        })
 
-      // 仅显式 one-shot `options.system` 走 `_meta.antigravity.systemPrompt.append`。
-      // 严禁将 DSH 主循环的前导 `role === 'system'` 提升进 `systemPrompt.append`（见 claims.md #39）。
-      const systemViaMeta = Boolean(options.system) && link.supportsSystemPromptAppend()
-      const session = await link.newSession({
-        cwd: this.#options.cwd,
-        mcpServers,
-        _meta: buildSessionMeta({
-          hasBridgeTools: mcpServers.length > 0,
-          ...(systemViaMeta && options.system ? { systemAppend: options.system } : {}),
-        }),
-      }, { signal: options.signal })
-      sessionId = session.sessionId
-      this.observeSessionTier(session._meta, account)
-      throwIfAborted(options.signal)
+        const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
+        bridgeBegun = tools.length > 0
 
-      if (await this.#shouldRetryMissingModel('session/new', attempt, link, avoidLink, session.configOptions, options.model, account)) {
-        if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试')
-        this.#closeSessionAndNotifyIfEphemeral(link, sessionId, options.purpose !== undefined, account)
-        return await this.openNew(bridgeOwner, options, account, 1, link)
-      }
-
-      const configOptions = await this.#syncOpenedSession({
-        link,
-        sessionId,
-        response: session,
-        options,
-        authoritative: options.purpose === undefined,
-      })
-      return { link, sessionId, systemViaMeta, configOptions }
-    } catch (error) {
-      const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
-      if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
-      if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '会话初始化失败')
-      this.#closeSessionAndNotifyIfEphemeral(link, sessionId, options.purpose !== undefined, account)
-      if (
-        missingModel
-        && attempt === 0
-        && link !== avoidLink
-        && !options.signal?.aborted
-        && await this.tryRetireLinkForMissingModel(link, options.model, account)
-      ) {
-        this.#options.log?.warn(
-          `antigravity-acp: session/new 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
+        // 仅显式 one-shot `options.system` 走 `_meta.antigravity.systemPrompt.append`。
+        // 严禁将 DSH 主循环的前导 `role === 'system'` 提升进 `systemPrompt.append`（见 claims.md #39）。
+        const systemViaMeta = Boolean(options.system) && link.supportsSystemPromptAppend()
+        const session = await link.newSession(
+          {
+            cwd: this.#resolveCwd(options.sessionId),
+            mcpServers,
+            _meta: buildSessionMeta({
+              hasBridgeTools: mcpServers.length > 0,
+              ...(systemViaMeta && options.system ? { systemAppend: options.system } : {}),
+            }),
+          },
+          { signal: options.signal },
         )
-        return await this.openNew(bridgeOwner, options, account, 1, link)
-      }
-      throw error
-    }
+        sessionId = session.sessionId
+        this.observeSessionTier(session._meta, account)
+        throwIfAborted(options.signal)
+
+        if (
+          await this.#shouldRetryMissingModel(
+            'session/new',
+            curAttempt,
+            link,
+            curAvoid,
+            session.configOptions,
+            options.model,
+            account,
+          )
+        ) {
+          if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试')
+          this.#closeSessionAndNotifyIfEphemeral(link, sessionId, ephemeral, account)
+          return { retry: true }
+        }
+
+        const mcpCheck = await this.#verifyMcpPreloadOrRecover({
+          opName: 'session/new',
+          link,
+          avoidLink: curAvoid,
+          bridgeOwner,
+          mcpServers,
+          sessionId,
+          failureCount: mcpPreloadFailures,
+          cleanupBeforeRetry: () => {
+            const brokenId = sessionId
+            sessionId = undefined
+            bridgeBegun = false
+            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+          },
+        })
+        if (mcpCheck !== 'ok') {
+          mcpPreloadFailures += 1
+          return { retry: true, avoidCurrentLink: mcpCheck === 'retry-fresh-link', countModelAttempt: false }
+        }
+
+        const configOptions = await this.#syncOpenedSession({
+          link,
+          sessionId,
+          response: session,
+          options,
+          authoritative: !ephemeral,
+        })
+        return { retry: false, value: { link, sessionId, systemViaMeta, configOptions } }
+      },
+    })
   }
 
   async resume(
@@ -233,93 +421,124 @@ export class SessionLifecycleService {
   ): Promise<LiveSession> {
     const closing = this.#pendingCloses.get(entry.sessionId)
     if (closing) await closing
-    const link = await this.#options.getLink(this.#options.handlers, options.signal)
-    this.#options.observeLink(link)
-
     const tools = options.tools ?? []
-    try {
-      const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
-      const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
-      const response = await link.resumeSession({
-        sessionId: entry.sessionId,
-        cwd: this.#options.cwd,
-        mcpServers,
-        _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
-      }, { signal: options.signal, timeoutMs })
+    let mcpPreloadFailures = 0
 
-      if (await this.#shouldRetryMissingModel('session/resume', attempt, link, avoidLink, response.configOptions, options.model, account)) {
-        this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试恢复')
-        return await this.resume(chatKey, bridgeOwner, entry, options, promptTimeoutMs, account, needsConfigUpdate, 1, link)
-      }
-
-      const configOptions = await this.#syncOpenedSession({
-        link,
-        sessionId: entry.sessionId,
-        response,
-        options,
-        authoritative: false,
-      })
-      this.#options.log?.info(
-        `antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} sent=${entry.sentCount}`
-        + `${needsConfigUpdate ? `（原位切换配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}，免重放）` : ''}`,
-      )
-      return this.#options.coordinator.registerResumed({
-        key: chatKey,
-        entry,
-        link,
-        usesTools: tools.length > 0,
-        route: routeFingerprint(options),
-        routeBase: routeBaseFingerprint(options),
-        routeSystem: routeSystemFingerprint(options),
-        configOptions,
-        systemDigest: systemMessagesDigest(options.messages),
-        accountId: account?.id,
-        accountRevision: account?.revision,
-      })
-    } catch (error) {
-      const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
-      if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
-      this.#options.bridge.invalidateScope(bridgeOwner, '恢复失败')
-      if (options.signal?.aborted) {
-        this.#options.coordinator.drop(chatKey, false)
-        throwIfAborted(options.signal)
-      }
-      if (
-        missingModel
-        && attempt === 0
-        && link !== avoidLink
-        && await this.tryRetireLinkForMissingModel(link, options.model, account)
-      ) {
-        this.#options.log?.warn(
-          `antigravity-acp: session/resume 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
+    return await this.#withModelRecovery<LiveSession>({
+      opLabel: 'session/resume',
+      model: options.model,
+      account,
+      signal: options.signal,
+      initialAttempt: attempt,
+      initialAvoidLink: avoidLink,
+      run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
+        onFail(() => {
+          this.#options.bridge.invalidateScope(bridgeOwner, '恢复失败')
+        })
+        const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
+        const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
+        const response = await link.resumeSession(
+          {
+            sessionId: entry.sessionId,
+            cwd: entry.cwd || this.#resolveCwd(options.sessionId),
+            mcpServers,
+            _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
+          },
+          { signal: options.signal, timeoutMs },
         )
-        return await this.resume(chatKey, bridgeOwner, entry, options, promptTimeoutMs, account, needsConfigUpdate, 1, link)
-      }
-      if (
-        error instanceof LlmError
-        && (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED || error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
-      ) {
+
+        if (
+          await this.#shouldRetryMissingModel(
+            'session/resume',
+            curAttempt,
+            link,
+            curAvoid,
+            response.configOptions,
+            options.model,
+            account,
+          )
+        ) {
+          this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试恢复')
+          return { retry: true }
+        }
+
+        const mcpCheck = await this.#verifyMcpPreloadOrRecover({
+          opName: 'session/resume',
+          link,
+          avoidLink: curAvoid,
+          bridgeOwner,
+          mcpServers,
+          sessionId: entry.sessionId,
+          failureCount: mcpPreloadFailures,
+          cleanupBeforeRetry: async () => {
+            await this.closeSessionQuietly(link, entry.sessionId)
+          },
+        })
+        if (mcpCheck !== 'ok') {
+          mcpPreloadFailures += 1
+          return { retry: true, avoidCurrentLink: mcpCheck === 'retry-fresh-link', countModelAttempt: false }
+        }
+
+        const configOptions = await this.#syncOpenedSession({
+          link,
+          sessionId: entry.sessionId,
+          response,
+          options,
+          authoritative: false,
+        })
+        this.#options.log?.info(
+          `antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} sent=${entry.sentCount}` +
+            `${needsConfigUpdate ? `（原位切换配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}，免重放）` : ''}`,
+        )
+        return {
+          retry: false,
+          value: this.#options.coordinator.registerResumed({
+            key: chatKey,
+            entry,
+            link,
+            usesTools: tools.length > 0,
+            route: routeFingerprint(options),
+            routeBase: routeBaseFingerprint(options),
+            routeSystem: routeSystemFingerprint(options),
+            configOptions,
+            systemDigest: systemMessagesDigest(options.messages),
+            accountId: account?.id,
+            accountRevision: account?.revision,
+          }),
+        }
+      },
+      onAbort: () => {
         this.#options.coordinator.drop(chatKey, false)
-        throw error
-      }
-      // 远端明确返回 `-32002`（会话不存在）时将磁盘映射标记为 `resetPending: true`（不删除条目），
-      // 确保同进程重试及进程重启后均可安全走 `reset-fresh` 自愈而非永久锁死（Issue #23）；
-      // 其余失败（Unknown model ID、超时、断链等）保留原有效磁盘映射以便后续 resume（Issue #15）。
-      const notFound = isResourceNotFoundError(error)
-      if (notFound) {
-        this.#options.coordinator.markResetPending(chatKey, { entry, allowFreshRetry: true })
-        await this.#options.coordinator.flushStore()
-      } else {
-        this.#options.coordinator.drop(chatKey, false)
-      }
-      const detail = notFound
-        ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
-        : `session/resume 失败：${error instanceof Error ? error.message : String(error)}`
-      throw LlmError.fromFailure({
-        message: `无法接上原 ACP 会话（${detail}）。请新开会话后再试。`,
-        code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
-      })
-    }
+      },
+      onTerminalError: async (error) => {
+        if (
+          error instanceof LlmError &&
+          (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED ||
+            error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH ||
+            error.code === AGY_ADAPTER_ERROR.MCP_PRELOAD_FAILED)
+        ) {
+          this.#options.coordinator.drop(chatKey, false)
+          throw error
+        }
+        // 远端明确返回 `-32002`（会话不存在）时将磁盘映射标记为 `resetPending: true`（不删除条目），
+        // 确保同进程重试及进程重启后均可安全走 `reset-fresh` 自愈而非永久锁死（Issue #23）；
+        // 其余失败（Unknown model ID、超时、断链等）保留原有效磁盘映射以便后续 resume（Issue #15）。
+        const notFound = isResourceNotFoundError(error)
+        if (notFound) {
+          this.#options.coordinator.markResetPending(chatKey, { entry, allowFreshRetry: true })
+          await this.#options.coordinator.flushStore()
+        } else {
+          this.#options.coordinator.drop(chatKey, false)
+        }
+        const detail = notFound
+          ? `远端 ACP 会话不存在或已失效（-32002）：${error instanceof Error ? error.message : String(error)}`
+          : `session/resume 失败：${error instanceof Error ? error.message : String(error)}`
+        throw LlmError.fromFailure({
+          message: `无法接上原 ACP 会话（${detail}）。请新开会话后再试。`,
+          code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
+        })
+      },
+    })
   }
 
   async fork(
@@ -338,83 +557,116 @@ export class SessionLifecycleService {
       await parentClosing
       throwIfAborted(options.signal)
     }
-    const link = await this.#options.getLink(this.#options.handlers, options.signal)
-    this.#options.observeLink(link)
-
     const tools = options.tools ?? []
-    let bridgeBegun = false
-    let forkedSessionId: string | undefined
-    try {
-      const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
-      bridgeBegun = tools.length > 0
+    let mcpPreloadFailures = 0
 
-      const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
-      const response = await link.forkSession({
-        sessionId: parentEntry.sessionId,
-        cwd: this.#options.cwd,
-        mcpServers,
-        _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
-      }, { signal: options.signal, timeoutMs })
-      forkedSessionId = response.sessionId
-      throwIfAborted(options.signal)
+    return await this.#withModelRecovery<LiveSession | undefined>({
+      opLabel: 'session/fork',
+      model: options.model,
+      account,
+      signal: options.signal,
+      initialAttempt: attempt,
+      initialAvoidLink: avoidLink,
+      run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
+        let bridgeBegun = false
+        let forkedSessionId: string | undefined
+        onFail(() => {
+          if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '分叉失败')
+          void this.closeSessionQuietly(link, forkedSessionId)
+        })
 
-      if (await this.#shouldRetryMissingModel('session/fork', attempt, link, avoidLink, response.configOptions, options.model, account)) {
-        if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试分叉')
-        void this.closeSessionQuietly(link, forkedSessionId)
-        return await this.fork(chatKey, bridgeOwner, parentEntry, options, promptTimeoutMs, account, needsConfigUpdate, 1, link)
-      }
+        const mcpServers = await this.#prepareBridgeRegistration(tools, bridgeOwner, options.signal)
+        bridgeBegun = tools.length > 0
 
-      const configOptions = await this.#syncOpenedSession({
-        link,
-        sessionId: forkedSessionId,
-        response,
-        options,
-        authoritative: false,
-      })
-      this.#options.log?.info(
-        `antigravity-acp: 已免重放分叉 ACP 会话 parent=${parentEntry.sessionId} -> session=${forkedSessionId} sent=${parentEntry.sentCount}`
-        + `${needsConfigUpdate ? `（同步配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}）` : ''}`,
-      )
-      return this.#options.coordinator.registerForked({
-        key: chatKey,
-        sessionId: forkedSessionId,
-        parentEntry,
-        link,
-        usesTools: tools.length > 0,
-        route: routeFingerprint(options),
-        routeBase: routeBaseFingerprint(options),
-        routeSystem: routeSystemFingerprint(options),
-        configOptions,
-        systemDigest: systemMessagesDigest(options.messages),
-        accountId: account?.id,
-        accountRevision: account?.revision,
-      })
-    } catch (error) {
-      const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
-      if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
-      if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '分叉失败')
-      void this.closeSessionQuietly(link, forkedSessionId)
-      if (options.signal?.aborted) throwIfAborted(options.signal)
-      if (
-        missingModel
-        && attempt === 0
-        && link !== avoidLink
-        && await this.tryRetireLinkForMissingModel(link, options.model, account)
-      ) {
-        this.#options.log?.warn(
-          `antigravity-acp: session/fork 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
+        const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
+        const response = await link.forkSession(
+          {
+            sessionId: parentEntry.sessionId,
+            cwd: this.#resolveCwd(options.sessionId),
+            mcpServers,
+            _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
+          },
+          { signal: options.signal, timeoutMs },
         )
-        return await this.fork(chatKey, bridgeOwner, parentEntry, options, promptTimeoutMs, account, needsConfigUpdate, 1, link)
-      }
-      if (isResourceNotFoundError(error)) {
-        this.#options.log?.warn('antigravity-acp: session/fork 父 ACP 会话已不存在（-32002），将回退到新会话冷重放')
-        return undefined
-      }
-      if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY) {
-        throw LlmError.fromFailure({ message: error.message, code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
-      }
-      throw error
-    }
+        forkedSessionId = response.sessionId
+        throwIfAborted(options.signal)
+
+        if (
+          await this.#shouldRetryMissingModel(
+            'session/fork',
+            curAttempt,
+            link,
+            curAvoid,
+            response.configOptions,
+            options.model,
+            account,
+          )
+        ) {
+          if (bridgeBegun) this.#options.bridge.invalidateScope(bridgeOwner, '模型目录残缺，退位旧链路重试分叉')
+          void this.closeSessionQuietly(link, forkedSessionId)
+          return { retry: true }
+        }
+
+        const mcpCheck = await this.#verifyMcpPreloadOrRecover({
+          opName: 'session/fork',
+          link,
+          avoidLink: curAvoid,
+          bridgeOwner,
+          mcpServers,
+          sessionId: forkedSessionId,
+          failureCount: mcpPreloadFailures,
+          cleanupBeforeRetry: () => {
+            const brokenId = forkedSessionId
+            forkedSessionId = undefined
+            bridgeBegun = false
+            this.#closeSessionAndNotifyIfEphemeral(link, brokenId, true, account)
+          },
+        })
+        if (mcpCheck !== 'ok') {
+          mcpPreloadFailures += 1
+          return { retry: true, avoidCurrentLink: mcpCheck === 'retry-fresh-link', countModelAttempt: false }
+        }
+
+        const configOptions = await this.#syncOpenedSession({
+          link,
+          sessionId: forkedSessionId,
+          response,
+          options,
+          authoritative: false,
+        })
+        this.#options.log?.info(
+          `antigravity-acp: 已免重放分叉 ACP 会话 parent=${parentEntry.sessionId} -> session=${forkedSessionId} sent=${parentEntry.sentCount}` +
+            `${needsConfigUpdate ? `（同步配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}）` : ''}`,
+        )
+        return {
+          retry: false,
+          value: this.#options.coordinator.registerForked({
+            key: chatKey,
+            sessionId: forkedSessionId,
+            parentEntry,
+            link,
+            usesTools: tools.length > 0,
+            route: routeFingerprint(options),
+            routeBase: routeBaseFingerprint(options),
+            routeSystem: routeSystemFingerprint(options),
+            configOptions,
+            systemDigest: systemMessagesDigest(options.messages),
+            accountId: account?.id,
+            accountRevision: account?.revision,
+          }),
+        }
+      },
+      onTerminalError: (error) => {
+        if (isResourceNotFoundError(error)) {
+          this.#options.log?.warn('antigravity-acp: session/fork 父 ACP 会话已不存在（-32002），将回退到新会话冷重放')
+          return undefined
+        }
+        if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY) {
+          throw LlmError.fromFailure({ message: error.message, code: AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY })
+        }
+        throw error
+      },
+    })
   }
 
   /**
@@ -433,91 +685,104 @@ export class SessionLifecycleService {
     attempt = 0,
     avoidLink?: AgentLink,
   ): Promise<NewSessionResult | undefined> {
-    const link = await this.#options.getLink(this.#options.handlers, options.signal)
-    this.#options.observeLink(link)
-    if (!link.supportsForkSession()) {
-      return undefined
-    }
-    throwIfAborted(options.signal)
+    return await this.#withModelRecovery<NewSessionResult | undefined>({
+      opLabel: '压缩临时 session/fork',
+      model: options.model,
+      account,
+      signal: options.signal,
+      initialAttempt: attempt,
+      initialAvoidLink: avoidLink,
+      run: async ({ link, attempt: curAttempt, avoidLink: curAvoid, onFail }) => {
+        if (!link.supportsForkSession()) {
+          return { retry: false, value: undefined }
+        }
+        throwIfAborted(options.signal)
 
-    const pendingClose = this.#pendingCloses.get(sourceSessionId)
-    if (pendingClose) {
-      await pendingClose
-      throwIfAborted(options.signal)
-    }
+        const pendingClose = this.#pendingCloses.get(sourceSessionId)
+        if (pendingClose) {
+          await pendingClose
+          throwIfAborted(options.signal)
+        }
 
-    let forkedSessionId: string | undefined
-    try {
-      const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
-      const systemViaMeta = Boolean(options.system && link.supportsSystemPromptAppend())
-      const response = await link.forkSession({
-        sessionId: sourceSessionId,
-        cwd: this.#options.cwd,
-        mcpServers: [],
-        _meta: buildSessionMeta({
-          hasBridgeTools: false,
-          ...(systemViaMeta ? { systemAppend: options.system } : {}),
-          ...(forkMessageId ? { forkMessageId } : {}),
-        }),
-      }, { signal: options.signal, timeoutMs })
-      forkedSessionId = response.sessionId
-      throwIfAborted(options.signal)
+        let forkedSessionId: string | undefined
+        onFail(() => {
+          this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
+        })
 
-      if (await this.#shouldRetryMissingModel('session/fork', attempt, link, avoidLink, response.configOptions, options.model, account)) {
-        this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
-        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, 1, link)
-      }
-
-      const configOptions = await this.#syncOpenedSession({
-        link,
-        sessionId: forkedSessionId,
-        response,
-        options,
-        authoritative: false,
-      })
-      this.#options.log?.info(
-        `antigravity-acp: 已为上下文压缩免重放分叉临时 ACP 会话 source=${sourceSessionId} -> session=${forkedSessionId}`
-        + `${forkMessageId ? ` messageId=${forkMessageId}` : ''}`
-        + `${needsConfigUpdate ? `（同步配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}）` : ''}`,
-      )
-      return {
-        link,
-        sessionId: forkedSessionId,
-        systemViaMeta,
-        configOptions,
-      }
-    } catch (error) {
-      const missingModel = isModelNotFoundErrorText(error instanceof Error ? error.message : String(error))
-      if (missingModel) this.#options.coordinator.markLinkConfigDirty(link)
-      this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
-      if (options.signal?.aborted) throwIfAborted(options.signal)
-      if (
-        missingModel
-        && attempt === 0
-        && link !== avoidLink
-        && await this.tryRetireLinkForMissingModel(link, options.model, account)
-      ) {
-        this.#options.log?.warn(
-          `antigravity-acp: 压缩临时 session/fork 选型命中 Unknown model ID（${options.model}），已优雅退位旧进程并冷启新进程重试`,
+        const timeoutMs = Math.min(promptTimeoutMs ?? 1_800_000, 120_000)
+        const systemViaMeta = Boolean(options.system && link.supportsSystemPromptAppend())
+        const response = await link.forkSession(
+          {
+            sessionId: sourceSessionId,
+            cwd: this.#resolveCwd(options.sessionId),
+            mcpServers: [],
+            _meta: buildSessionMeta({
+              hasBridgeTools: false,
+              ...(systemViaMeta ? { systemAppend: options.system } : {}),
+              ...(forkMessageId ? { forkMessageId } : {}),
+            }),
+          },
+          { signal: options.signal, timeoutMs },
         )
-        return await this.forkEphemeral(sourceSessionId, options, promptTimeoutMs, account, needsConfigUpdate, forkMessageId, 1, link)
-      }
-      const invalidForkPoint = forkMessageId !== undefined
-        && error instanceof AgentLinkError
-        && error.code === AGY_LINK_ERROR.AGENT_REFUSED
-        && error.jsonRpc?.code === -32602
-      if (
-        isResourceNotFoundError(error)
-        || invalidForkPoint
-        || (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY)
-      ) {
-        this.#options.log?.warn(
-          `antigravity-acp: 压缩临时 session/fork 不可用（${error instanceof Error ? error.message : String(error)}），将回退到冷重放摘要`,
+        forkedSessionId = response.sessionId
+        throwIfAborted(options.signal)
+
+        if (
+          await this.#shouldRetryMissingModel(
+            'session/fork',
+            curAttempt,
+            link,
+            curAvoid,
+            response.configOptions,
+            options.model,
+            account,
+          )
+        ) {
+          this.#closeSessionAndNotifyIfEphemeral(link, forkedSessionId, true, account)
+          return { retry: true }
+        }
+
+        const configOptions = await this.#syncOpenedSession({
+          link,
+          sessionId: forkedSessionId,
+          response,
+          options,
+          authoritative: false,
+        })
+        this.#options.log?.info(
+          `antigravity-acp: 已为上下文压缩免重放分叉临时 ACP 会话 source=${sourceSessionId} -> session=${forkedSessionId}` +
+            `${forkMessageId ? ` messageId=${forkMessageId}` : ''}` +
+            `${needsConfigUpdate ? `（同步配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}）` : ''}`,
         )
-        return undefined
-      }
-      throw error
-    }
+        return {
+          retry: false,
+          value: {
+            link,
+            sessionId: forkedSessionId,
+            systemViaMeta,
+            configOptions,
+          },
+        }
+      },
+      onTerminalError: (error) => {
+        const invalidForkPoint =
+          forkMessageId !== undefined &&
+          error instanceof AgentLinkError &&
+          error.code === AGY_LINK_ERROR.AGENT_REFUSED &&
+          error.jsonRpc?.code === -32602
+        if (
+          isResourceNotFoundError(error) ||
+          invalidForkPoint ||
+          (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY)
+        ) {
+          this.#options.log?.warn(
+            `antigravity-acp: 压缩临时 session/fork 不可用（${error instanceof Error ? error.message : String(error)}），将回退到冷重放摘要`,
+          )
+          return undefined
+        }
+        throw error
+      },
+    })
   }
 
   /* ── 内部共享步骤 ────────────────────────────────────────────────── */
@@ -550,7 +815,7 @@ export class SessionLifecycleService {
       return false
     }
     this.#options.coordinator.markLinkConfigDirtyIfModelMissing(link, configOptions)
-    if (!await this.tryRetireLinkForMissingModel(link, model, account)) return false
+    if (!(await this.tryRetireLinkForMissingModel(link, model, account))) return false
     this.#options.log?.warn(
       `antigravity-acp: ${opName} 返回的模型列表缺失 ${model}（疑似常驻 ACP 进程目录残缺），已优雅退位旧进程并冷启新进程重试`,
     )
@@ -569,7 +834,9 @@ export class SessionLifecycleService {
     this.#options.catalog.observeAvailableModels(response)
     const drifted = this.#options.coordinator.markLinkConfigDirtyIfModelMissing(link, response.configOptions)
     if (authoritative && drifted > 0) {
-      this.#options.log?.warn(`antigravity-acp: 观测到上游模型列表收缩，已标记同链路 ${drifted} 个会话下次复用前强制校准模型`)
+      this.#options.log?.warn(
+        `antigravity-acp: 观测到上游模型列表收缩，已标记同链路 ${drifted} 个会话下次复用前强制校准模型`,
+      )
     }
     const updated = await applySessionSelection({
       link,
@@ -610,11 +877,9 @@ export function isModelMissingFromConfigOptions(
  *   与 `tools/list` 上的 `antigravity/alwaysLoad` 构成双保险；`agy 1.5.25` 实测兼容忽略该字段）；
  * - 仅显式 one-shot `options.system` 追加 `systemPrompt.append`。
  */
-export function buildSessionMeta(options: {
-  hasBridgeTools?: boolean
-  systemAppend?: string
-  forkMessageId?: string
-} = {}): Record<string, unknown> {
+export function buildSessionMeta(
+  options: { hasBridgeTools?: boolean; systemAppend?: string; forkMessageId?: string } = {},
+): Record<string, unknown> {
   const antigravity: Record<string, unknown> = {}
   if (options.hasBridgeTools) {
     antigravity.eagerMcpServers = [BRIDGE_MCP_SERVER_NAME]
@@ -625,19 +890,13 @@ export function buildSessionMeta(options: {
   return {
     disableBuiltInTools: true,
     ...(Object.keys(antigravity).length > 0 ? { antigravity } : {}),
-    ...(options.forkMessageId
-      ? { jetbrains: { air: { fork: { messageId: options.forkMessageId } } } }
-      : {}),
+    ...(options.forkMessageId ? { jetbrains: { air: { fork: { messageId: options.forkMessageId } } } } : {}),
   }
 }
 
 /** 提取 `agy 1.5.25+` `session/new` 响应中 `_meta.antigravity.tier.name` 套餐名。 */
 export function extractAntigravityTierName(meta: unknown): string | undefined {
-  if (!meta || typeof meta !== 'object') return undefined
-  const antigravity = (meta as { antigravity?: unknown }).antigravity
-  if (!antigravity || typeof antigravity !== 'object') return undefined
-  const tier = (antigravity as { tier?: unknown }).tier
-  if (!tier || typeof tier !== 'object') return undefined
-  const name = (tier as { name?: unknown }).name
+  if (!isRecord(meta) || !isRecord(meta.antigravity) || !isRecord(meta.antigravity.tier)) return undefined
+  const name = meta.antigravity.tier.name
   return typeof name === 'string' && name.trim().length > 0 ? name.trim() : undefined
 }

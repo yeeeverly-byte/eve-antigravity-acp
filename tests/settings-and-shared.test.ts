@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
 import { isVolatile, updateVolatile } from '@deepseek-ai/cosmokit'
+import { describe, expect, it } from 'vitest'
 import { Config, LIVE_SETTING_KEYS, liveHostConfig } from '../src/settings.js'
 import {
   canonicalHiddenModels,
@@ -12,16 +12,22 @@ import {
 } from '../src/shared/model-groups.js'
 import {
   ANTIGRAVITY_REMOTE_INVOCATIONS,
-  PACKAGE_NAME,
-  REMOTE_SERVICE_NAME,
   matchSettingsNamespace,
+  PACKAGE_NAME,
   parseAccountIdRequest,
+  parseAccountsResult,
+  parseAntigravityEvent,
   parseImportRefreshTokenRequest,
+  parseInstallCliResult,
+  parseListModelsRequest,
   parseMaintainStorageRequest,
+  parseModelsResult,
+  parseQuotaSnapshot,
   parseReadQuotaRequest,
   parseStartLoginRequest,
   parseStorageStatsResult,
   parseSubmitCallbackRequest,
+  REMOTE_SERVICE_NAME,
 } from '../src/shared/rpc-contract.js'
 
 describe('v1.0 settings schema & shared contracts', () => {
@@ -31,9 +37,15 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(live.hiddenModels).toEqual(['model-a'])
     expect(live.resumeSessions).toBe(true)
     expect(live.showComposerQuota).toBe(true)
+    expect(live.enableNativeImageGeneration).toBe(false)
 
-    const next = Config({ hiddenModels: ['model-b'], resumeSessions: false, showComposerQuota: false })
-    for (const key of ['hiddenModels', 'resumeSessions', 'showComposerQuota'] as const) {
+    const next = Config({
+      hiddenModels: ['model-b'],
+      resumeSessions: false,
+      showComposerQuota: false,
+      enableNativeImageGeneration: true,
+    })
+    for (const key of ['hiddenModels', 'resumeSessions', 'showComposerQuota', 'enableNativeImageGeneration'] as const) {
       if (isVolatile(parsed[key]) && isVolatile(next[key])) {
         updateVolatile(parsed[key], next[key])
       }
@@ -41,7 +53,9 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(live.hiddenModels).toEqual(['model-b'])
     expect(live.resumeSessions).toBe(false)
     expect(live.showComposerQuota).toBe(false)
+    expect(live.enableNativeImageGeneration).toBe(true)
     expect(LIVE_SETTING_KEYS).toContain('showComposerQuota')
+    expect(LIVE_SETTING_KEYS).toContain('enableNativeImageGeneration')
     expect(LIVE_SETTING_KEYS).not.toContain('proxyBypass')
     expect(LIVE_SETTING_KEYS).not.toContain('modelOverrides')
     expect(LIVE_SETTING_KEYS).not.toContain('cliQuotaEnabled')
@@ -86,10 +100,9 @@ describe('v1.0 settings schema & shared contracts', () => {
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/installCli`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/getStorageStats`,
       `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/maintainStorage`,
+      `${PACKAGE_NAME}#${REMOTE_SERVICE_NAME}/watchEvents`,
     ])
-    const arities = Object.fromEntries(
-      ANTIGRAVITY_REMOTE_INVOCATIONS.map((d) => [d.method, d.parameters.length]),
-    )
+    const arities = Object.fromEntries(ANTIGRAVITY_REMOTE_INVOCATIONS.map((d) => [d.method, d.parameters.length]))
     expect(arities).toEqual({
       readQuota: 1,
       listModels: 1,
@@ -103,7 +116,87 @@ describe('v1.0 settings schema & shared contracts', () => {
       installCli: 0,
       getStorageStats: 0,
       maintainStorage: 1,
+      watchEvents: 0,
     })
+    const watchDesc = ANTIGRAVITY_REMOTE_INVOCATIONS.find((d) => d.method === 'watchEvents')
+    expect(watchDesc?.mode).toBe('stream')
+    expect(watchDesc?.cancellation).toEqual({ parameter: 'signal' })
+
+    expect(parseListModelsRequest(undefined)).toBeUndefined()
+    expect(parseListModelsRequest({ force: true })).toEqual({ force: true })
+    expect(() => parseListModelsRequest({ force: 'true' })).toThrow(TypeError)
+    expect(parseModelsResult({ status: 'ok', models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }] })).toEqual({
+      status: 'ok',
+      models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+    })
+    expect(() => parseModelsResult({ status: 'ok', models: [{ id: 123, name: 'bad' }] })).toThrow(TypeError)
+    expect(
+      parseQuotaSnapshot({
+        status: 'ok',
+        updatedAt: '2026-12-14T00:00:00Z',
+        groups: [{ name: 'Gemini', buckets: [{ name: '5h', remainingPct: 80, disabled: false }] }],
+      }),
+    ).toMatchObject({ status: 'ok' })
+    expect(parseReadQuotaRequest({ force: true, mode: 'swr', accountId: 'acc-1' })).toEqual({
+      force: true,
+      mode: 'swr',
+      accountId: 'acc-1',
+    })
+    expect(() => parseReadQuotaRequest({ mode: 'bogus' })).toThrow(TypeError)
+    expect(
+      parseQuotaSnapshot({
+        status: 'loading',
+        accountId: 'acc-1',
+        updatedAt: '2026-12-18T00:00:00Z',
+        groups: [],
+        stale: true,
+        refreshing: true,
+      }),
+    ).toMatchObject({ status: 'loading', accountId: 'acc-1', stale: true, refreshing: true })
+    expect(
+      parseAntigravityEvent({
+        kind: 'quota-updated',
+        accountId: 'acc-1',
+        snapshot: {
+          status: 'ok',
+          accountId: 'acc-1',
+          updatedAt: '2026-12-18T00:00:00Z',
+          groups: [{ name: 'Gemini', buckets: [{ name: '5h', remainingPct: 90, disabled: false }] }],
+        },
+        timestamp: 1234,
+      }),
+    ).toMatchObject({ kind: 'quota-updated', accountId: 'acc-1', snapshot: { status: 'ok' } })
+    expect(() =>
+      parseQuotaSnapshot({
+        status: 'ok',
+        updatedAt: '2026-12-14T00:00:00Z',
+        groups: [{ name: 'Gemini', buckets: [{ name: '5h', disabled: 'no' }] }],
+      }),
+    ).toThrow(TypeError)
+    expect(
+      parseAccountsResult({
+        accounts: [{ id: 'system', alias: 'Main', system: true, active: true, ready: true, createdAt: 1 }],
+        activeAccountId: 'system',
+        auth: { phase: 'idle' },
+        cliInstalled: true,
+      }),
+    ).toMatchObject({ activeAccountId: 'system' })
+    expect(() =>
+      parseAccountsResult({
+        accounts: [],
+        activeAccountId: 'system',
+        auth: { phase: 'bogus-phase' },
+        cliInstalled: true,
+      }),
+    ).toThrow(TypeError)
+    expect(parseInstallCliResult({ installed: true, message: 'ok' })).toEqual({ installed: true, message: 'ok' })
+    expect(() => parseInstallCliResult({ installed: 'yes', message: 'ok' })).toThrow(TypeError)
+    expect(parseAntigravityEvent({ kind: 'accounts-changed', accountId: 'acc-1', timestamp: 100 })).toEqual({
+      kind: 'accounts-changed',
+      accountId: 'acc-1',
+      timestamp: 100,
+    })
+    expect(() => parseAntigravityEvent({ kind: 'unknown', timestamp: 100 })).toThrow(TypeError)
     expect(parseMaintainStorageRequest({ action: 'compact' })).toEqual({ action: 'compact' })
     expect(parseMaintainStorageRequest({ action: 'clean-old' })).toEqual({ action: 'clean-old' })
     expect(() => parseMaintainStorageRequest({ action: 'drop-all' })).toThrow(TypeError)
@@ -112,7 +205,10 @@ describe('v1.0 settings schema & shared contracts', () => {
       count: 12,
       totalSize: '4.2 MB',
     })
-    expect(parseReadQuotaRequest({ force: true, model: ' gemini-4-neon ' })).toEqual({ force: true, model: 'gemini-4-neon' })
+    expect(parseReadQuotaRequest({ force: true, model: ' gemini-4-neon ' })).toEqual({
+      force: true,
+      model: 'gemini-4-neon',
+    })
     expect(() => parseReadQuotaRequest({ force: 'yes' })).toThrow(TypeError)
     expect(() => parseStartLoginRequest({ mode: 'relogin' })).toThrow(TypeError)
     expect(parseStartLoginRequest({ mode: 'add', alias: 'Work' })).toEqual({ mode: 'add', alias: 'Work' })
@@ -122,7 +218,9 @@ describe('v1.0 settings schema & shared contracts', () => {
       refreshToken: '1//0e-test-token',
     })
     expect(() => parseImportRefreshTokenRequest({ refreshToken: '   ' })).toThrow(TypeError)
-    expect(() => parseImportRefreshTokenRequest({ mode: 'relogin', refreshToken: '1//0e-test-token' })).toThrow(TypeError)
+    expect(() => parseImportRefreshTokenRequest({ mode: 'relogin', refreshToken: '1//0e-test-token' })).toThrow(
+      TypeError,
+    )
     expect(parseAccountIdRequest({ id: ' acc_1 ' })).toEqual({ id: 'acc_1' })
     expect(() => parseSubmitCallbackRequest({})).toThrow(TypeError)
   })
@@ -132,13 +230,26 @@ describe('v1.0 settings schema & shared contracts', () => {
       status: 'ok',
       updatedAt: new Date().toISOString(),
       groups: [
-        { id: 'grp_gemini', name: 'Gemini Models', buckets: [{ name: '5h', window: '5h', remainingPct: 80, disabled: false }] },
-        { id: 'grp_argon', name: 'Gemini 4 Argon', buckets: [{ name: '5h', window: '5h', remainingPct: 30, disabled: false }] },
+        {
+          id: 'grp_gemini',
+          name: 'Gemini Models',
+          buckets: [{ name: '5h', window: '5h', remainingPct: 80, disabled: false }],
+        },
+        {
+          id: 'grp_argon',
+          name: 'Gemini 4 Argon',
+          buckets: [{ name: '5h', window: '5h', remainingPct: 30, disabled: false }],
+        },
         { name: 'Vela Experimental', buckets: [{ name: '5h', window: '5h', remainingPct: 45, disabled: false }] },
         { name: 'Empty Group', buckets: [] },
       ],
     })
-    expect(withArgon.map((g) => g.name)).toEqual(['Gemini Models', 'Gemini 4 Argon', 'Vela Experimental', 'Empty Group'])
+    expect(withArgon.map((g) => g.name)).toEqual([
+      'Gemini Models',
+      'Gemini 4 Argon',
+      'Vela Experimental',
+      'Empty Group',
+    ])
     expect(resolveQuotaGroupForModel(withArgon, 'gemini-4-argon')).toMatchObject({
       matchKind: 'specific',
       group: { name: 'Gemini 4 Argon' },
@@ -186,7 +297,9 @@ describe('v1.0 settings schema & shared contracts', () => {
       group: { id: 'special_pool', name: 'Special Pool' },
     })
 
-    expect(matchSettingsNamespace([{ ns: 'include:llm-antigravity-acp', revision: 2 }])?.ns).toBe('include:llm-antigravity-acp')
+    expect(matchSettingsNamespace([{ ns: 'include:llm-antigravity-acp', revision: 2 }])?.ns).toBe(
+      'include:llm-antigravity-acp',
+    )
     expect(matchSettingsNamespace([{ ns: 'llm-antigravity-acp', revision: 1 }])?.ns).toBe('llm-antigravity-acp')
     expect(matchSettingsNamespace([{ ns: 'custom:row', revision: 3 }])).toBeUndefined()
   })
